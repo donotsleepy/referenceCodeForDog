@@ -1,29 +1,72 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Task3 route GUI.
+Task3 route GUI based on magicdog_sdk-latest/example/python/viz_nav/viz_nav.py.
 
 This GUI is for building a map, placing inspection points on the map, assigning
 actions to each point, and saving a route JSON that task3_recorder_executor.py
 can execute automatically.
+
+The robot session, map handling, localization/nav polling, and joystick stream
+follow the latest viz_nav.py implementation.  The multi-point route editor and
+per-point actions remain Task3-specific extensions.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import logging
 import math
 import os
+import platform
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from types import ModuleType
+from typing import Any, Callable, Optional
 
 import numpy as np
+
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+LATEST_SDK_ROOT = WORKSPACE_ROOT / "magicdog_sdk-latest"
+LATEST_VIZ_NAV_FILE = LATEST_SDK_ROOT / "example" / "python" / "viz_nav" / "viz_nav.py"
+LATEST_VIZ_NAV_DIR = LATEST_VIZ_NAV_FILE.parent
+
+
+def _latest_sdk_runtime_dirs() -> list[Path]:
+    """Return latest-SDK Python/native-library directories for this machine."""
+    machine = platform.machine().lower()
+    arch_names = [machine]
+    if machine in {"amd64", "x64"}:
+        arch_names.append("x86_64")
+    elif machine in {"arm64", "armv8l"}:
+        arch_names.append("aarch64")
+    candidates = [LATEST_SDK_ROOT / "build"]
+    candidates.extend(LATEST_SDK_ROOT / "lib" / arch for arch in arch_names)
+    result: list[Path] = []
+    for path in candidates:
+        if path.is_dir() and path not in result:
+            result.append(path)
+    return result
+
+
+def _prepare_latest_sdk_import_path() -> None:
+    """Prefer magicdog_sdk-latest over an older SDK already present in PYTHONPATH."""
+    for path in reversed(_latest_sdk_runtime_dirs()):
+        text = str(path)
+        if text in sys.path:
+            sys.path.remove(text)
+        sys.path.insert(0, text)
+    viz_dir = str(LATEST_VIZ_NAV_DIR)
+    if viz_dir not in sys.path:
+        sys.path.insert(0, viz_dir)
+
 
 try:
     import tkinter as tk
@@ -54,9 +97,10 @@ except Exception as exc:
 else:
     _VIDEO_IMPORT_ERROR = None
 
+_prepare_latest_sdk_import_path()
+
 from task3_recorder_executor import (
     TASK3_ROOT,
-    MagicDogTask3,
     RtspFrameSource,
     route_points_to_steps,
 )
@@ -69,6 +113,240 @@ logging.basicConfig(
 )
 
 
+_LATEST_VIZ_NAV_MODULE: Optional[ModuleType] = None
+
+
+def _load_latest_viz_nav() -> ModuleType:
+    """Load the latest reference module lazily so --no-robot remains usable."""
+    global _LATEST_VIZ_NAV_MODULE
+    if _LATEST_VIZ_NAV_MODULE is not None:
+        return _LATEST_VIZ_NAV_MODULE
+    if not LATEST_VIZ_NAV_FILE.is_file():
+        raise RuntimeError(f"Latest viz_nav.py not found: {LATEST_VIZ_NAV_FILE}")
+    _prepare_latest_sdk_import_path()
+    spec = importlib.util.spec_from_file_location("magicdog_latest_viz_nav", LATEST_VIZ_NAV_FILE)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load latest viz_nav.py: {LATEST_VIZ_NAV_FILE}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except SystemExit as exc:
+        sys.modules.pop(spec.name, None)
+        raise RuntimeError(str(exc)) from exc
+    except Exception:
+        sys.modules.pop(spec.name, None)
+        raise
+    _LATEST_VIZ_NAV_MODULE = module
+    return module
+
+
+class LatestVizNavTask3:
+    """Task3 adapter around the latest viz_nav.py RobotSession.
+
+    Only the small API used by this route editor is exposed.  SDK connection,
+    background localization/nav polling, map raster conversion, and the 20 Hz
+    joystick stream are delegated to the latest reference implementation.
+    """
+
+    def __init__(self, local_ip: str, robot_ip: str, no_robot: bool = False) -> None:
+        self.local_ip = local_ip
+        self.robot_ip = robot_ip
+        self.no_robot = no_robot
+        self.viz: Optional[ModuleType] = None
+        self.session = None
+        self.connected = False
+        self.joystick_streaming = False
+        self.connection_message = ""
+
+    def _require_session(self):
+        if self.no_robot:
+            return None
+        if not self.session or not self.connected:
+            raise RuntimeError("Connect first")
+        return self.session
+
+    def _require_ok(self, status: Any, label: str) -> None:
+        if self.no_robot:
+            return
+        if self.viz is None or not self.viz._status_ok(status):
+            code = getattr(status, "code", "?")
+            message = getattr(status, "message", "")
+            raise RuntimeError(f"{label} failed: code={code} message={message}")
+
+    def connect(self) -> None:
+        if self.no_robot:
+            self.connected = True
+            self.connection_message = "Connected (--no-robot, latest viz_nav workflow)"
+            return
+        self.viz = _load_latest_viz_nav()
+        self.session = self.viz.RobotSession()
+        ok, message = self.session.connect(self.local_ip, self.robot_ip)
+        if not ok:
+            self.session = None
+            raise RuntimeError(message)
+        self.connected = True
+        self.connection_message = message
+
+    def disconnect(self) -> None:
+        if self.session is not None:
+            self.session.disconnect()
+        self.session = None
+        self.connected = False
+        self.joystick_streaming = False
+
+    def set_nav_gait(self) -> None:
+        if self.no_robot:
+            return
+        session = self._require_session()
+        ok, message = session.set_gait(self.viz.magicdog.GaitMode.GAIT_DOWN_CLIMB_STAIRS)
+        if not ok:
+            raise RuntimeError(f"set nav gait failed: {message}")
+
+    def recovery_stand(self, settle_s: float = 3.0) -> None:
+        if self.no_robot:
+            return
+        session = self._require_session()
+        ok, message = session.execute_trick(self.viz.magicdog.TrickAction.ACTION_RECOVERY_STAND)
+        if not ok:
+            raise RuntimeError(f"recovery stand failed: {message}")
+        time.sleep(max(0.0, settle_s))
+        ok, message = session.set_gait(self.viz.magicdog.GaitMode.GAIT_STAND_R)
+        if not ok:
+            raise RuntimeError(f"set stand gait failed: {message}")
+
+    def prepare_manual_drive(self) -> None:
+        self.set_nav_gait()
+
+    def start_joystick_stream(
+        self, get_axes: Callable[[], tuple[float, float, float, float]]
+    ) -> None:
+        if self.no_robot:
+            self.joystick_streaming = True
+            return
+        session = self._require_session()
+        status = session.high.enable_joy_stick()
+        message = str(getattr(status, "message", ""))
+        if not self.viz._status_ok(status) and "already enabled" not in message.lower():
+            self._require_ok(status, "enable_joy_stick")
+        session.start_joy_loop(get_axes)
+        self.joystick_streaming = True
+
+    def stop_joystick_stream(self, send_zero: bool = True) -> None:
+        if self.no_robot:
+            self.joystick_streaming = False
+            return
+        session = self._require_session()
+        if send_zero and session.high is not None:
+            command = self.viz.magicdog.JoystickCommand()
+            command.left_x_axis = 0.0
+            command.left_y_axis = 0.0
+            command.right_x_axis = 0.0
+            command.right_y_axis = 0.0
+            try:
+                session.high.send_joystick_command(command)
+            except Exception:
+                pass
+        session._stop_joy()
+        self.joystick_streaming = False
+
+    def start_mapping(self) -> None:
+        if self.no_robot:
+            return
+        status = self._require_session().slam.start_mapping()
+        self._require_ok(status, "start_mapping")
+
+    def cancel_mapping(self) -> None:
+        if self.no_robot:
+            return
+        status = self._require_session().slam.cancel_mapping()
+        self._require_ok(status, "cancel_mapping")
+
+    def save_map(self, name: str) -> None:
+        if self.no_robot:
+            return
+        status = self._require_session().slam.save_map(name)
+        self._require_ok(status, "save_map")
+
+    def get_map_infos(self) -> tuple[str, list[Any]]:
+        if self.no_robot:
+            return "", []
+        status, info = self._require_session().slam.get_all_map_info()
+        self._require_ok(status, "get_all_map_info")
+        return str(info.current_map_name), list(info.map_infos)
+
+    def get_map_raster(
+        self, map_info: Any
+    ) -> tuple[Optional[np.ndarray], tuple[float, float], float, str]:
+        if self.no_robot:
+            return None, (0.0, 0.0), 0.05, ""
+        meta = map_info.map_meta_data
+        array = self.viz._image_bytes_to_array(meta.map_image_data)
+        origin = (float(meta.origin.position[0]), float(meta.origin.position[1]))
+        resolution = float(meta.resolution) if float(meta.resolution) > 0 else 0.05
+        return array, origin, resolution, str(map_info.map_name)
+
+    def load_map(self, name: str) -> None:
+        if self.no_robot:
+            return
+        status = self._require_session().slam.load_map(name)
+        message = str(getattr(status, "message", ""))
+        if self.viz._status_ok(status):
+            return
+        if "已经是默认地图" in message or "already" in message.lower():
+            logging.info("load_map skipped: %s", message)
+            return
+        self._require_ok(status, "load_map")
+
+    def delete_map(self, name: str) -> None:
+        if self.no_robot:
+            return
+        status = self._require_session().slam.delete_map(name)
+        self._require_ok(status, "delete_map")
+
+    def switch_location(self) -> None:
+        if self.no_robot:
+            return
+        status = self._require_session().slam.switch_to_location()
+        self._require_ok(status, "switch_to_location")
+
+    def switch_idle(self) -> None:
+        if self.no_robot:
+            return
+        status = self._require_session().slam.switch_to_idle()
+        self._require_ok(status, "switch_to_idle")
+
+    def activate_navigation(self) -> None:
+        if self.no_robot:
+            return
+        status = self._require_session().slam.activate_nav_mode(self.viz.magicdog.NavMode.GRID_MAP)
+        self._require_ok(status, "activate_nav_mode")
+
+    def get_pose(self) -> Optional[tuple[float, float, float]]:
+        if self.no_robot:
+            return (0.0, 0.0, 0.0)
+        session = self._require_session()
+        with session._lock:
+            localization = session.localization
+        if localization is None:
+            return None
+        if hasattr(localization, "is_localization") and not localization.is_localization:
+            return None
+        pose = localization.pose
+        return (
+            float(pose.position[0]),
+            float(pose.position[1]),
+            float(pose.orientation[2]),
+        )
+
+    def get_nav_status_text(self) -> str:
+        if self.no_robot:
+            return "no-robot"
+        session = self._require_session()
+        with session._lock:
+            return session.nav_status_msg or "—"
+
+
 class Task3RouteGui:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -76,7 +354,7 @@ class Task3RouteGui:
         self.root.title("MagicDog Task3 Route GUI")
         self.root.geometry("1320x840")
 
-        self.dog: Optional[MagicDogTask3] = None
+        self.dog: Optional[LatestVizNavTask3] = None
         self.connected = False
         self.map_infos: list[Any] = []
         self.map_array: Optional[np.ndarray] = None
@@ -93,7 +371,6 @@ class Task3RouteGui:
         self.mapping_active = False
         self._joy_axes = (0.0, 0.0, 0.0, 0.0)
         self._joy_running = False
-        self._joy_thread: Optional[threading.Thread] = None
         self._video_running = False
         self._video_thread: Optional[threading.Thread] = None
         self._video_source: Optional[RtspFrameSource] = None
@@ -217,7 +494,7 @@ class Task3RouteGui:
         drive.pack(fill=tk.X, pady=(10, 0))
         ttk.Button(drive, text="Recovery Stand", command=self._recovery_stand).grid(row=0, column=0, sticky="ew", padx=3, pady=3)
         ttk.Button(drive, text="Nav Gait", command=self._prepare_manual_drive).grid(row=0, column=1, sticky="ew", padx=3, pady=3)
-        ttk.Button(drive, text="Enable Joy", command=self._enable_joystick).grid(row=0, column=2, sticky="ew", padx=3, pady=3)
+        ttk.Button(drive, text="Start Joy Stream", command=self._enable_joystick).grid(row=0, column=2, sticky="ew", padx=3, pady=3)
         ttk.Label(drive, text="Move").grid(row=1, column=0, sticky=tk.W, padx=3, pady=2)
         ttk.Scale(drive, from_=0.10, to=0.80, variable=self.drive_speed_var, orient=tk.HORIZONTAL).grid(row=1, column=1, columnspan=2, sticky="ew", padx=3, pady=2)
         ttk.Label(drive, text="Turn").grid(row=2, column=0, sticky=tk.W, padx=3, pady=2)
@@ -419,31 +696,32 @@ class Task3RouteGui:
         if self.connected:
             return
         try:
-            self.dog = MagicDogTask3(self.local_ip_var.get(), self.robot_ip_var.get(), self.args.no_robot)
+            self.dog = LatestVizNavTask3(
+                self.local_ip_var.get().strip(),
+                self.robot_ip_var.get().strip(),
+                self.args.no_robot,
+            )
             self.dog.connect()
             self.connected = True
             self._drive_prepared = False
-            self.status_var.set("Connected")
-            self._start_joy_loop()
+            self.status_var.set(self.dog.connection_message or "Connected (latest viz_nav.py)")
             self._sync_rtsp_url()
             self._start_video()
         except Exception as exc:
+            self.dog = None
             messagebox.showerror("Connect failed", str(exc))
 
     def _disconnect(self) -> None:
         self._stop_drive()
-        self._joy_running = False
-        if self._joy_thread:
-            self._joy_thread.join(timeout=1.0)
-            self._joy_thread = None
         if self.dog:
             self.dog.disconnect()
+        self.dog = None
         self._stop_video()
         self.connected = False
         self._drive_prepared = False
         self.status_var.set("Disconnected")
 
-    def _dog(self) -> MagicDogTask3:
+    def _dog(self) -> LatestVizNavTask3:
         if not self.dog or not self.connected:
             raise RuntimeError("Connect first")
         return self.dog
@@ -595,7 +873,13 @@ class Task3RouteGui:
         self._run_dog(_do, "prepare_manual_drive")
 
     def _enable_joystick(self) -> None:
-        self._run_dog(lambda: self._dog().enable_joystick(strict=True), "enable_joystick")
+        def _do() -> None:
+            if not self._drive_prepared:
+                self._dog().prepare_manual_drive()
+                self._drive_prepared = True
+            self._start_joy_loop()
+
+        self._run_dog(_do, "start_joystick_stream")
 
     def _use_current_pose_init(self) -> None:
         if self.localization_pose is None:
@@ -608,22 +892,12 @@ class Task3RouteGui:
         self.status_var.set(f"init pose selected ({x:.2f},{y:.2f},{yaw:.2f})")
 
     def _start_joy_loop(self) -> None:
-        if self._joy_thread and self._joy_thread.is_alive():
+        dog = self._dog()
+        if dog.joystick_streaming:
+            self._joy_running = True
             return
         self._joy_running = True
-        self._joy_thread = threading.Thread(target=self._joy_loop, daemon=True)
-        self._joy_thread.start()
-
-    def _joy_loop(self) -> None:
-        while self._joy_running:
-            if self.connected and self.dog:
-                lx, ly, rx, ry = self._joy_axes
-                if any(abs(v) > 1e-6 for v in self._joy_axes):
-                    try:
-                        self.dog.send_joystick(lx, ly, rx, ry)
-                    except Exception as exc:
-                        logging.debug("joystick: %s", exc)
-            time.sleep(0.05)
+        dog.start_joystick_stream(lambda: self._joy_axes)
 
     def _start_drive(self, lx: float, ly: float, rx: float) -> None:
         if self.connected and self.dog and not self._drive_prepared:
@@ -636,12 +910,19 @@ class Task3RouteGui:
         move_speed = float(self.drive_speed_var.get())
         turn_speed = float(self.turn_speed_var.get())
         self._joy_axes = (lx * move_speed, ly * move_speed, rx * turn_speed, 0.0)
+        if self.connected and self.dog and not self.dog.joystick_streaming:
+            try:
+                self._start_joy_loop()
+            except Exception as exc:
+                self._joy_axes = (0.0, 0.0, 0.0, 0.0)
+                self.status_var.set(f"start joystick stream failed: {exc}")
 
     def _stop_drive(self) -> None:
         self._joy_axes = (0.0, 0.0, 0.0, 0.0)
+        self._joy_running = False
         if self.connected and self.dog:
             try:
-                self.dog.stop_motion()
+                self.dog.stop_joystick_stream(send_zero=True)
             except Exception:
                 pass
 
@@ -1017,8 +1298,9 @@ class Task3RouteGui:
 
     def _script_dict(self) -> dict[str, Any]:
         script = {
-            "version": 2,
+            "version": 3,
             "created_at": datetime.now().isoformat(timespec="seconds"),
+            "sdk_reference": "magicdog_sdk-latest/example/python/viz_nav/viz_nav.py",
             "local_ip": self.local_ip_var.get().strip(),
             "robot_ip": self.robot_ip_var.get().strip(),
             "rtsp_url": self.rtsp_url_var.get().strip() or self._default_rtsp_url(),
@@ -1111,8 +1393,32 @@ class Task3RouteGui:
         if self.args.no_robot:
             cmd.append("--no-robot")
         try:
-            subprocess.Popen(cmd, cwd=str(TASK3_ROOT.parents[1]))
-            self.status_var.set("executor started")
+            # Latest viz_nav keeps the joystick stream disabled during autonomous
+            # navigation.  Release this GUI's RTSP/gRPC resources before starting
+            # the executor so two clients cannot fight over motion or the camera.
+            if self.connected:
+                self._disconnect()
+            env = os.environ.copy()
+            runtime_dirs = _latest_sdk_runtime_dirs()
+            python_dirs = [str(path) for path in runtime_dirs]
+            existing_pythonpath = env.get("PYTHONPATH", "")
+            if existing_pythonpath:
+                python_dirs.append(existing_pythonpath)
+            env["PYTHONPATH"] = os.pathsep.join(python_dirs)
+
+            native_dirs = [
+                str(path)
+                for path in runtime_dirs
+                if path.parent.name == "lib" or path.name == "build"
+            ]
+            existing_ld_path = env.get("LD_LIBRARY_PATH", "")
+            if existing_ld_path:
+                native_dirs.append(existing_ld_path)
+            if native_dirs:
+                env["LD_LIBRARY_PATH"] = os.pathsep.join(native_dirs)
+
+            subprocess.Popen(cmd, cwd=str(WORKSPACE_ROOT), env=env)
+            self.status_var.set("executor started with magicdog_sdk-latest")
         except Exception as exc:
             messagebox.showerror("Execute failed", str(exc))
 
@@ -1126,7 +1432,9 @@ class Task3RouteGui:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="MagicDog Task3 route GUI")
+    parser = argparse.ArgumentParser(
+        description="MagicDog Task3 route GUI (based on magicdog_sdk-latest viz_nav.py)"
+    )
     parser.add_argument("--local-ip", default="192.168.55.10")
     parser.add_argument("--robot-ip", default="192.168.55.200")
     parser.add_argument("--rtsp-port", type=int, default=8082)
